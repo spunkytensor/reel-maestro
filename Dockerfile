@@ -33,7 +33,7 @@ FROM ${WOLFI_BASE} AS whisper-build
 ENV VIRTUAL_ENV=/opt/whisper
 # Keep OpenSSL's SHA-224 fix required by pip with Python 3.11.17.
 RUN apk add --no-cache python-3.11=3.11.17-r3 build-base python-3.11-dev=3.11.17-r3 \
-      openssl-4.0-libcrypto=4.0.3-r6 openssl-4.0-libssl=4.0.3-r6 \
+      openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0 \
     && python3.11 -m venv "$VIRTUAL_ENV"
 COPY docker/requirements-whisper.txt /tmp/requirements-whisper.txt
 RUN "$VIRTUAL_ENV/bin/pip" install --disable-pip-version-check --no-cache-dir \
@@ -55,9 +55,9 @@ COPY docker/build-ffmpeg.sh /usr/share/reelmaestro/sources/build-ffmpeg.sh
 RUN apk add --no-cache \
       ca-certificates ca-certificates-bundle=20260909-r3 \
       nodejs-24=24.22.3-r2 python-3.11=3.11.17-r3 \
-      openssl-4.0-libcrypto=4.0.3-r6 openssl-4.0-libssl=4.0.3-r6 \
+      openssl-4.0-libcrypto=4.0.4-r0 openssl-4.0-libssl=4.0.4-r0 \
       ttf-dejavu=2.37-r9 libstdc++ libgomp \
-    && apk add --no-cache --allow-untrusted /tmp/packages/ffmpeg-9.0-9.0.2-r0.apk \
+    && apk add --no-cache --allow-untrusted /tmp/packages/ffmpeg-9.0-9.0.3-r0.apk \
     && rm -rf /tmp/packages \
     && test "$REELMAESTRO_UID" -ne 0 \
     && test "$REELMAESTRO_GID" -ne 0 \
