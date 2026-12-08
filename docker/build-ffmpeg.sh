@@ -4,10 +4,10 @@
 set -eu
 
 mkdir -p /sources /build /package /packages
-curl -fsSL https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz -o /sources/ffmpeg-9.0.2.tar.xz
-echo '8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e  /sources/ffmpeg-9.0.2.tar.xz' | sha256sum -c -
-tar -xf /sources/ffmpeg-9.0.2.tar.xz -C /build
-cd /build/ffmpeg-9.0.2
+curl -fsSL https://ffmpeg.org/releases/ffmpeg-9.0.3.tar.xz -o /sources/ffmpeg-9.0.3.tar.xz
+echo 'ca9648b3add91f598ae8fecdddc18d8e58adc210efff22fd14a3ed39664aa7da  /sources/ffmpeg-9.0.3.tar.xz' | sha256sum -c -
+tar -xf /sources/ffmpeg-9.0.3.tar.xz -C /build
+cd /build/ffmpeg-9.0.3
 patch -p1 < /ffmpeg-loudnorm-silence.patch
 cp /ffmpeg-loudnorm-silence.patch /sources/
 ./configure --prefix=/usr --disable-doc --disable-debug --disable-autodetect \
@@ -42,7 +42,7 @@ PY
 mkdir -p /control
 cat >/control/.PKGINFO <<EOF
 pkgname = ffmpeg-9.0
-pkgver = 9.0.2-r0
+pkgver = 9.0.3-r0
 pkgdesc = Reel Maestro FFmpeg source build with libass subtitle rendering
 url = https://ffmpeg.org/
 builddate = $(date +%s)
@@ -60,10 +60,10 @@ depend = lame-libs
 depend = x264-libs
 depend = libcrypto3
 depend = libssl3
-provides = ffmpeg=9.0.2-r0
+provides = ffmpeg=9.0.3-r0
 datahash = $(sha256sum /tmp/data.tar.gz | cut -d ' ' -f1)
 EOF
 tar -C /control --format=ustar --blocking-factor=1 -cf /tmp/control.tar .PKGINFO
 # APK control streams omit the two tar end-of-archive blocks.
 head -c -1024 /tmp/control.tar | gzip -n >/tmp/control.tar.gz
-cat /tmp/control.tar.gz /tmp/data.tar.gz >/packages/ffmpeg-9.0-9.0.2-r0.apk
+cat /tmp/control.tar.gz /tmp/data.tar.gz >/packages/ffmpeg-9.0-9.0.3-r0.apk

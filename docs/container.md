@@ -12,7 +12,7 @@ which fixes the HTTP/2 denial-of-service CVE-2026-123863. The Studio build stage
 uses the official Node 24.22.3 image, which the runtime image does not include. The pinned
 Wolfi base also includes patched Brotli and glibc packages.
 
-FFmpeg 9.0.2 is compiled with libass, x264, and MP3 support and installed as a local APK, so it
+FFmpeg 9.0.3 is compiled with libass, x264, and MP3 support and installed as a local APK, so it
 remains visible to the package inventory and vulnerability scanner. Its source
 archive, GPL text, configuration, and build recipe are retained under
 `/usr/share/reelmaestro/sources/`. The local package uses revision `r0`; it does
