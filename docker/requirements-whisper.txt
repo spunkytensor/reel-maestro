@@ -6,7 +6,7 @@ filelock==4.3.0
 fsspec==2026.9.0
 idna==3.20
 Jinja2==3.1.6
-llvmlite==0.49.0
+llvmlite==0.50.0
 MarkupSafe==3.0.4
 more-itertools==11.1.0
 mpmath==1.3.0
