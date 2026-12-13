@@ -860,7 +860,10 @@ export async function createApp(
           cwd: directory,
           detached: true,
           stdio: ["ignore", job.revisionPlanPath ? "pipe" : "ignore", "pipe"],
-          env,
+          env: {
+            ...env,
+            REELMAESTRO_ASSET_CACHE: path.join(outDir, ".assets"),
+          },
         });
       } catch {
         transition(job.id, "failed", "Generation process failed", {
@@ -1191,6 +1194,10 @@ function validatePlan(value: unknown): PlanInput | string {
   const input = plainObject(value);
   if (!input) return "Invalid plan";
   const keys = new Set([
+    "director",
+    "audience",
+    "score",
+    "effects",
     "prompt",
     "source",
     "format",
@@ -1254,7 +1261,32 @@ function validatePlan(value: unknown): PlanInput | string {
   const advanced =
     input.advanced === undefined ? undefined : validateAdvanced(input.advanced);
   if (typeof advanced === "string") return advanced;
+  const { director, audience, score, effects } = input;
+  if (
+    director !== undefined &&
+    !oneOf(director, ["auto", "mystery", "emotional", "documentary"])
+  )
+    return "Invalid director treatment";
+  if (
+    (score !== undefined && typeof score !== "boolean") ||
+    (effects !== undefined && typeof effects !== "boolean")
+  )
+    return "Invalid director audio options";
+  if (
+    audience !== undefined &&
+    (typeof audience !== "string" ||
+      audience.length > 500 ||
+      /[\u0000\r\n]/.test(audience))
+  )
+    return "Invalid audience";
+  if (!director && (score || effects || audience?.trim()))
+    return "Choose a director treatment first";
+  if (score && advanced?.musicAssetId)
+    return "Choose a score or your own track";
   return {
+    ...(director
+      ? { director, score, effects, audience: audience?.trim() }
+      : {}),
     prompt: input.prompt,
     source: input.source,
     format: input.format,
@@ -1304,7 +1336,11 @@ async function buildArgs(
   if (input.minutes !== undefined)
     args.push("--minutes", String(input.minutes));
   if (!input.narration) args.push("--no-narration");
-  if (input.music) args.push("--music-gen");
+  if (input.director) args.push("--director", input.director);
+  if (input.audience) args.push(`--audience=${input.audience}`);
+  if (input.effects) args.push("--effects");
+  if (input.score) args.push("--score");
+  else if (input.music) args.push("--music-gen");
   if (input.video === "all") args.push("--video");
   if (!input.captions) args.push("--no-captions");
   if (input.speed !== undefined) args.push("--speed", String(input.speed));

@@ -84,6 +84,7 @@ export function Editor({
     if (downloadRequested) setDownloads(true);
   }, [downloadRequested]);
   const [versions, setVersions] = useState(false);
+  const [direction, setDirection] = useState(false);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [exportPreset, setExportPreset] = useState<"web" | "social" | "pro">(
@@ -137,8 +138,14 @@ export function Editor({
   }));
   const scene = scenes[Math.min(selected, scenes.length - 1)];
   const audio = run.artifacts.find((artifact) => artifact.name === "audio.mp3");
+  const stems = run.artifacts.filter(({ name }) =>
+    /^(score|ambience|effects)\.wav$/.test(name),
+  );
   const music = run.artifacts.find(
-    (artifact) => artifact.kind === "audio" && artifact.name !== "audio.mp3",
+    (artifact) =>
+      artifact.kind === "audio" &&
+      artifact.name !== "audio.mp3" &&
+      !stems.includes(artifact),
   );
 
   function select(index: number) {
@@ -435,6 +442,14 @@ export function Editor({
               >
                 Customize video
               </button>
+              {run.director && (
+                <button
+                  className="btn quiet"
+                  onClick={() => setDirection(true)}
+                >
+                  Director’s notes
+                </button>
+              )}
               <div className="row mobile-undo">
                 <button
                   className="btn quiet"
@@ -554,8 +569,21 @@ export function Editor({
                 src={music.url}
               />
             ) : (
-              <p className="caption">No separate soundtrack is available.</p>
+              !stems.length && (
+                <p className="caption">No separate soundtrack is available.</p>
+              )
             )}
+            {stems.map(({ name, url }) => {
+              const label = name[0].toUpperCase() + name.slice(1, -4);
+              return (
+                <div key={name}>
+                  <a className="text-button" href={url} download={name}>
+                    Download {label.toLowerCase()}
+                  </a>
+                  <audio aria-label={label} controls preload="none" src={url} />
+                </div>
+              );
+            })}
             <fieldset className="generation-controls" disabled={locked}>
               <Segmented
                 label="Soundtrack"
@@ -599,6 +627,44 @@ export function Editor({
           </div>
         )}
       </aside>
+
+      {direction && run.director && (
+        <Overlay
+          title="Director’s notes"
+          kind="sheet"
+          onClose={() => setDirection(false)}
+        >
+          <div className="list">
+            <h3 className="section">Treatment · {run.director.selected}</h3>
+            <p className="body ink-2">{run.director.rationale}</p>
+            {run.director.treatments.map(({ style, hook, arc }, index) => (
+              <Item
+                key={index}
+                label={`${style === run.director?.selected ? "Selected · " : ""}${style}`}
+                caption={[hook, arc].filter(Boolean).join(" — ")}
+              />
+            ))}
+          </div>
+          <div className="list">
+            <h3 className="section">Scene direction</h3>
+            {run.director.beats.map(({ id, voice, camera, sound }, index) => {
+              const scene =
+                run.scenes.find((scene) => scene.id === id) ??
+                run.scenes[index];
+              return (
+                <div key={index} className="item">
+                  <div className="item-copy">
+                    <p className="l">Scene {(scene?.index ?? index) + 1}</p>
+                    {voice && <p className="c">Voice: {voice}</p>}
+                    {camera && <p className="c">Camera: {camera}</p>}
+                    {sound && <p className="c">Sound: {sound}</p>}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </Overlay>
+      )}
 
       <div
         className="stage"

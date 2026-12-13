@@ -34,6 +34,7 @@ pub struct MusicTrack {
 /// without re-reading `Config`. Construct once via `new` and pass it (by reference) through the
 /// pipeline. `voice` is `pub` because `main.rs` may overwrite it after auto-picking from the
 /// script's narrator gender.
+#[derive(Clone)]
 pub struct OpenRouter {
     http: reqwest::Client,
     api_key: String,
@@ -42,6 +43,7 @@ pub struct OpenRouter {
     /// is an image-heavy, constrained scoring task a much cheaper vision model handles well.
     pub judge_model: String,
     pub image_model: String,
+    pub reference_cache: Option<std::path::PathBuf>,
     pub tts_model: String,
     pub music_model: String,
     pub video_model: String,
@@ -49,6 +51,18 @@ pub struct OpenRouter {
     /// Aspect-ratio string for every image/video generation this run ("9:16" or "16:9"),
     /// resolved from the output format's canvas.
     pub aspect: String,
+}
+
+pub enum VideoSource<'a> {
+    Still {
+        first: Option<&'a str>,
+        references: &'a [String],
+    },
+    Match {
+        first: &'a str,
+        last: &'a str,
+    },
+    Edit(&'a str),
 }
 
 enum StructuredJsonAttemptError {
@@ -76,6 +90,7 @@ impl OpenRouter {
             text_model: cfg.text_model.clone(),
             judge_model: cfg.judge_model.clone(),
             image_model: cfg.image_model.clone(),
+            reference_cache: None,
             tts_model: cfg.tts_model.clone(),
             music_model: cfg.music_model.clone(),
             video_model: cfg.video_model.clone(),
@@ -289,9 +304,9 @@ impl OpenRouter {
         };
         let alt = if primary == "mp3" { "pcm" } else { "mp3" };
 
-        match self.tts_request(text, primary).await {
+        match self.tts_request(text, primary, &self.voice, "").await {
             Ok(bytes) => Ok(Speech { bytes, format: primary.into() }),
-            Err(first) => match self.tts_request(text, alt).await {
+            Err(first) => match self.tts_request(text, alt, &self.voice, "").await {
                 Ok(bytes) => Ok(Speech { bytes, format: alt.into() }),
                 Err(second) => bail!(
                     "text-to-speech failed for {} (tried {primary} then {alt}):\n  {first}\n  {second}",
@@ -301,15 +316,34 @@ impl OpenRouter {
         }
     }
 
+    /// Gemini speech returns 24 kHz mono s16le PCM. Keep acting notes separate from input.
+    pub async fn directed_pcm(
+        &self,
+        text: &str,
+        voice: &str,
+        instructions: &str,
+    ) -> Result<Vec<u8>> {
+        self.tts_request(text, "pcm", voice, instructions).await
+    }
+
     /// One TTS attempt at a specific `response_format` ("mp3" or "pcm"). Surfaces a non-2xx
     /// response as an error so `text_to_speech` can fall back to the other format.
-    async fn tts_request(&self, text: &str, response_format: &str) -> Result<Vec<u8>> {
-        let body = json!({
+    async fn tts_request(
+        &self,
+        text: &str,
+        response_format: &str,
+        voice: &str,
+        instructions: &str,
+    ) -> Result<Vec<u8>> {
+        let mut body = json!({
             "model": self.tts_model,
             "input": text,
-            "voice": self.voice,
+            "voice": voice,
             "response_format": response_format,
         });
+        if !instructions.is_empty() {
+            body["instructions"] = json!(instructions);
+        }
         let resp = self.post("/audio/speech").json(&body).send().await?;
         let status = resp.status();
         if !status.is_success() {
@@ -406,36 +440,69 @@ impl OpenRouter {
         Ok(MusicTrack { bytes, format })
     }
 
-    /// Image-to-video (or text-to-video) via the async video jobs API: submit, poll until
-    /// the job completes, then download the MP4. `first_frame` is a base64 data URL used as
-    /// the first frame; pass `None` for pure text-to-video. `reference_urls` are character
-    /// reference images (Veo "ingredients") used ONLY on the text-to-video fallback, where the
-    /// rejected first frame would otherwise leave identities unanchored. `negative_prompt` rides
-    /// the provider passthrough; if a submit with it fails we retry once without it (per-model
-    /// passthrough support varies). Retries a *terminally-failed* job once (Veo's safety filter
-    /// is often non-deterministic, so a re-roll frequently succeeds).
+    /// Submit a job, poll until completion, then download the MP4. Only single-frame
+    /// requests can fall back to text. Edits and match cuts require their source media.
     pub async fn generate_video(
         &self,
         prompt: &str,
-        first_frame: Option<&str>,
-        reference_urls: &[String],
+        source: VideoSource<'_>,
         duration: u32,
         resolution: &str,
-        negative_prompt: Option<&str>,
     ) -> Result<Vec<u8>> {
-        const ATTEMPTS: usize = 2;
+        let negative_prompt = self
+            .video_model
+            .starts_with("google/veo")
+            .then_some(crate::video::NEGATIVE_PROMPT);
+        let attempts = if matches!(source, VideoSource::Still { .. }) {
+            2
+        } else {
+            1
+        };
         let mut last_err = String::new();
-        for attempt in 1..=ATTEMPTS {
-            let polling_url = self
-                .submit_with_fallbacks(
-                    prompt,
-                    first_frame,
-                    reference_urls,
-                    duration,
-                    resolution,
-                    negative_prompt,
-                )
-                .await?;
+        for attempt in 1..=attempts {
+            let polling_url = match source {
+                VideoSource::Still { first, references } => {
+                    self.submit_with_fallbacks(
+                        prompt,
+                        first,
+                        references,
+                        duration,
+                        resolution,
+                        negative_prompt,
+                    )
+                    .await?
+                }
+                VideoSource::Match { first, last } => {
+                    let mut body = video_request_body(
+                        &self.video_model,
+                        prompt,
+                        &self.aspect,
+                        Some(first),
+                        &[],
+                        duration,
+                        resolution,
+                        None,
+                    );
+                    body["frame_images"].as_array_mut().unwrap().push(json!({"type":"image_url","image_url":{"url":last},"frame_type":"last_frame"}));
+                    self.submit_body(body).await?
+                }
+                VideoSource::Edit(url) => {
+                    let mut body = video_request_body(
+                        &self.video_model,
+                        prompt,
+                        &self.aspect,
+                        None,
+                        &[],
+                        duration,
+                        resolution,
+                        None,
+                    );
+                    body["task"] = json!("edit");
+                    body["input_references"] =
+                        json!([{"type":"video_url","video_url":{"url":url}}]);
+                    self.submit_body(body).await?
+                }
+            };
 
             // Poll until done. Jobs take ~30s–several minutes; cap at ~10 minutes.
             let max_polls = 30;
@@ -475,9 +542,9 @@ impl OpenRouter {
                     // DETERMINISTIC block (e.g. the input frame contains a person/face Veo refuses
                     // to animate) will fail identically on re-submit, so a second attempt just wastes
                     // time and cost — fail fast instead.
-                    if attempt < ATTEMPTS && !is_deterministic_block(&last_err) {
+                    if attempt < attempts && !is_deterministic_block(&last_err) {
                         eprintln!(
-                            "    video job failed ({last_err}); re-rolling once ({}/{ATTEMPTS})",
+                            "    video job failed ({last_err}); re-rolling once ({}/{attempts})",
                             attempt + 1
                         );
                         continue;
@@ -543,7 +610,7 @@ impl OpenRouter {
     }
 
     /// Submit one video job and return the URL to poll for its result. Requests a clip in the
-    /// run's aspect ratio with no model-generated audio (we mix our own narration/music later).
+    /// run's aspect ratio and requests silent clips unless the model bundles audio.
     /// When `first_frame` is set it's attached as the clip's first frame for image-to-video.
     async fn submit_video(
         &self,
@@ -564,6 +631,10 @@ impl OpenRouter {
             resolution,
             negative_prompt,
         );
+        self.submit_body(body).await
+    }
+
+    async fn submit_body(&self, body: Value) -> Result<String> {
         let v = json_or_err(self.post("/videos").json(&body).send().await?).await?;
         // Prefer an absolute polling_url; fall back to constructing one from the job id.
         if let Some(url) = v["polling_url"].as_str() {
@@ -681,7 +752,7 @@ fn video_request_body(
         "aspect_ratio": aspect,
         "resolution": resolution,
         "duration": duration,
-        "generate_audio": false,
+        "generate_audio": model.starts_with("google/gemini-omni"),
     });
     if let Some(url) = first_frame {
         body["frame_images"] = json!([{

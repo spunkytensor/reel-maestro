@@ -49,6 +49,8 @@ export function Start({
   const approvalKey = useRef("");
   const submitting = useRef(false);
   const working = !!job && inProgress(job);
+  const { director, advanced } = input;
+  const clipCount = advanced?.videoScenes;
   useEffect(() => {
     if (!plan) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -215,6 +217,12 @@ export function Start({
                   change("quality", value);
                   if (value === "draft") {
                     change("music", false);
+                    change("score", undefined);
+                    if (director)
+                      change("advanced", {
+                        ...advanced,
+                        videoScenes: undefined,
+                      });
                     change("video", "off");
                   }
                 }}
@@ -223,8 +231,15 @@ export function Start({
             <p className="caption summary">
               Narration {input.narration ? "on" : "off"} · captions{" "}
               {input.captions ? "on" : "off"} · music{" "}
-              {input.music ? "on" : "off"} · video clips{" "}
-              {input.video === "all" ? "on" : "off"} ·{" "}
+              {input.score
+                ? "scored"
+                : input.music || advanced?.musicAssetId
+                  ? "on"
+                  : "off"}{" "}
+              · video clips{" "}
+              {clipCount ?? (input.video === "all" ? "on" : "off")} ·{" "}
+              {director &&
+                `Director: ${director}${input.effects ? " with effects" : ""} · `}
               <button
                 type="button"
                 className="text-button"
@@ -324,6 +339,62 @@ export function Start({
                   onChange={(value) => change("source", value)}
                 />
               </Item>
+              <Item
+                label="Production director"
+                caption="Choose a treatment to guide pacing, camera moves and sound."
+              >
+                <select
+                  className="field compact"
+                  aria-label="Production director"
+                  value={director ?? ""}
+                  onChange={(event) => {
+                    const next = event.target.value as PlanInput["director"];
+                    change("director", next || undefined);
+                    if (!next) {
+                      change("audience", undefined);
+                      change("score", undefined);
+                      change("effects", undefined);
+                      if (clipCount !== undefined)
+                        change("advanced", {
+                          ...advanced,
+                          videoScenes: undefined,
+                        });
+                    }
+                  }}
+                >
+                  <option value="">Classic</option>
+                  <option value="auto">Automatic</option>
+                  <option value="mystery">Mystery</option>
+                  <option value="emotional">Emotional</option>
+                  <option value="documentary">Documentary</option>
+                </select>
+              </Item>
+              {director && (
+                <>
+                  <Item label="Audience" caption="Optional">
+                    <input
+                      className="field"
+                      aria-label="Audience"
+                      maxLength={500}
+                      placeholder="Who’s watching?"
+                      value={input.audience ?? ""}
+                      onChange={(event) =>
+                        change("audience", event.target.value)
+                      }
+                    />
+                  </Item>
+                  <Item
+                    label="Sound effects"
+                    caption="Create Foley and ambience on this computer."
+                  >
+                    <Toggle
+                      label="Sound effects"
+                      checked={!!input.effects}
+                      onChange={(value) => change("effects", value)}
+                    />
+                  </Item>
+                </>
+              )}
               <Item label="Narration" caption="Automatic voice · normal pace">
                 <Toggle
                   label="Narration"
@@ -364,23 +435,31 @@ export function Start({
               )}
               <Item
                 label="Music"
-                caption="Generated music ducks under the narration"
+                caption={
+                  director
+                    ? "All tracks adapt to the scenes. Score creates music for this treatment."
+                    : "Generated music ducks under the narration"
+                }
               >
                 <Segmented
                   label="Music"
                   value={
-                    input.advanced?.musicAssetId
-                      ? "uploaded"
-                      : input.music
-                        ? "generated"
-                        : "none"
+                    input.score
+                      ? "score"
+                      : input.advanced?.musicAssetId
+                        ? "uploaded"
+                        : input.music
+                          ? "generated"
+                          : "none"
                   }
                   options={[
+                    ...(director ? [{ value: "score", label: "Score" }] : []),
                     { value: "generated", label: "Generated" },
                     { value: "none", label: "None" },
                     { value: "uploaded", label: "Your track" },
                   ]}
                   onChange={(value) => {
+                    change("score", value === "score" || undefined);
                     change("music", value === "generated");
                     if (value !== "uploaded")
                       change("advanced", {
@@ -405,7 +484,10 @@ export function Start({
                       ...input.advanced,
                       musicAssetId: asset?.id,
                     });
-                    if (asset) change("music", false);
+                    if (asset) {
+                      change("music", false);
+                      change("score", undefined);
+                    }
                   }}
                 />
               </div>
@@ -415,14 +497,48 @@ export function Start({
               >
                 <Segmented
                   label="Video clips"
-                  value={input.video}
+                  value={
+                    director && clipCount !== undefined ? "ranked" : input.video
+                  }
                   options={[
                     { value: "off", label: "Off" },
+                    ...(director
+                      ? [{ value: "ranked" as const, label: "Top scenes" }]
+                      : []),
                     { value: "all", label: "All scenes" },
                   ]}
-                  onChange={(value) => change("video", value)}
+                  onChange={(value) => {
+                    change("video", value === "all" ? "all" : "off");
+                    if (director || clipCount !== undefined)
+                      change("advanced", {
+                        ...advanced,
+                        videoScenes:
+                          value === "ranked" ? (clipCount ?? 1) : undefined,
+                      });
+                  }}
                 />
               </Item>
+              {director && clipCount !== undefined && (
+                <Item
+                  label="Number of clips"
+                  caption="Animate the scenes ranked highest by the director."
+                >
+                  <input
+                    className="field compact tc"
+                    aria-label="Number of clips"
+                    type="number"
+                    min="0"
+                    max="500"
+                    value={clipCount}
+                    onChange={(event) =>
+                      change("advanced", {
+                        ...advanced,
+                        videoScenes: Number(event.target.value),
+                      })
+                    }
+                  />
+                </Item>
+              )}
               <Item label="Captions" caption="Burned into the video">
                 <Toggle
                   label="Captions"
@@ -461,6 +577,7 @@ export function Start({
               />
             </div>
             <AdvancedControls
+              directed={!!director}
               value={input.advanced}
               onBusyChange={setUploading}
               onChange={(value) => change("advanced", value)}

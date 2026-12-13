@@ -59,6 +59,66 @@ open a download card; scene-image inspection stays separate from completed-video
 
 ![Reel Maestro Studio in dark mode showing an espresso video, scene list, and timeline](docs/studio-screenshot.png)
 
+## Production director
+
+In Studio, open **Customize → Production director**. Classic keeps the original pipeline. Automatic compares three treatments before writing the screenplay. Select Mystery, Emotional, or Documentary to choose the treatment yourself. Set an audience to guide language and pacing.
+
+Use **Ranked** clips to animate the scenes where motion matters most. **Score** requests one timed instrumental through OpenRouter. **Sound effects** builds ambience and Foley locally with FFmpeg. Open Director’s notes on a completed video to review the choices. Download individual stems from Music.
+
+```bash
+# Estimate without a key or generation calls.
+reelmaestro --topic "The last lighthouse keeper" --director auto --audience "Maritime history fans" \
+  --video-scenes 2 --hero-shot --motion-budget 0.75 --score --effects --dry-run
+
+# Generate only text. Inspect director.json and script.json before buying media.
+reelmaestro --topic "The last lighthouse keeper" --director mystery --plan-only
+
+# Replace RUN with the folder printed above. Each command can incur OpenRouter charges.
+reelmaestro --from RUN --director auto --audition
+reelmaestro --from RUN --director auto --voice Kore --video-scenes 2 --hero-shot \
+  --motion-budget 0.75 --score --effects --max-cost 2
+```
+
+`--director auto` on resume uses the saved treatment. It does not rewrite the screenplay. Repeat any desired media flags after `--plan-only`. With `--script`, the director varies the visual interpretation and keeps your words.
+
+| Control | Behavior |
+|---|---|
+| `--director auto\|mystery\|emotional\|documentary` | Plan treatments, camera direction, shot priorities, speakers, pauses, music and effects. |
+| `--audience TEXT` | Describe the intended audience on a fresh run. |
+| `--plan-only` | Stop after saving the screenplay and direction. |
+| `--audition` | Compare Kore, Puck and Aoede on the opening line in `audition-VOICE.mp3`. |
+| `--pronunciations FILE` | Supply a JSON dictionary such as `{"SQL":"sequel"}`. Captions keep the original spelling. |
+| `--motion-budget USD` | Fit selected clips and estimated reviews into a separate motion allowance. Unfunded shots stay still. |
+| `--hero-shot` | Try Gemini Omni 1.2 Flash for the top shot. Use the configured video model if Omni exceeds the allowance. Incompatible with local H3. |
+| `--match-cuts` | Supply the next still as the last frame when neighboring shots share a location and cast. Supports Veo 3.1, Omni and Seedance 2 through OpenRouter. |
+| `--edit-clip TEXT` | Upload one saved 3–15 second MP4 to Omni through OpenRouter. Save `scene-NN.edited.mp4` separately. |
+| `--score` | Request a timed score instead of `--music-gen` or `--music`. The model interprets cues. Local processing controls gain and silence. |
+| `--effects` | Render local sound layers. Edit a beat’s `ambience` or `effect` to `local:bell` to use `.assets/sounds/bell.wav`. |
+
+The mixer shifts the music by up to 250 ms to align strong accents with scene cuts. Set `ambience` to `clip` for a saved clip with usable audio. This includes all sounds on that clip, including any speech. Other effects use local synthesis or your WAV files.
+
+For a targeted edit, copy the stable scene ID from `script.json`. Remove `--dry-run` to submit the clip. The original stays in the render until you replace it with the candidate.
+
+```bash
+reelmaestro --from RUN --video-scene-id SCENE_ID --video-model google/gemini-omni-1.2-flash \
+  --edit-clip "Keep the framing and change the light to sunrise" --dry-run
+```
+
+Directed runs use Claude 5.5 Haiku, Sonnet or Opus for draft, standard or premium scripts. Haiku proposes treatments. Gemini 4 Neon reviews them. The review compares claims with the supplied material, without independent fact-checking. Standard and premium use Nano Banana 3 and Gemini 3.8 Flash TTS. Draft uses Flash Image 3.1 and Flash Lite TTS 3.8. Directed speech requires a Gemini TTS model on OpenRouter. Other model overrides retain precedence.
+
+`director.json` links cues to stable scene IDs. `timeline.json` records measured scene durations and the motion allocation. With validation enabled, the judge compares three sampled frames against the approved still. Rejected clips become `scene-NN.rejected.mp4` with a `scene-NN.review.json` verdict. Assembly uses the still instead. Local H3 clips never go to the hosted judge.
+
+`audio.mp3` contains narration. `score.wav`, `ambience.wav` and `effects.wav` contain active layers. `soundscape.wav` mixes them before narration ducking. `music.wav` stores the original generated score for reuse. The CLI caches reference images, speech takes, scores and effects under `<out>/.assets`. Set `REELMAESTRO_ASSET_CACHE` to share a private cache across CLI output roots. Studio uses its output root. Clearing generated cache entries affects future reuse, not finished videos.
+
+### Update prices without generating media
+
+```bash
+reelmaestro --refresh-catalog catalog.json
+reelmaestro --catalog catalog.json --topic "Night watch" --director auto --video-scenes 2 --dry-run
+```
+
+Refresh reads public OpenRouter metadata without credentials. `--catalog` uses the saved video rates and clip durations offline. The snapshot also records text and speech prices for comparison. Other stages use bundled planning estimates. Budgets limit estimates, not provider invoices. Retries, actual durations and model pricing can change the final cost.
+
 ## How it works
 
 ```mermaid
@@ -281,8 +341,8 @@ reelmaestro --from out/<run-folder> --end-card ./brand-card.png
 | `--music <file>` | — | Use your own audio file as the soundtrack (overrides `--music-gen`). |
 | `--mix <duck\|low>` | `duck` | How music sits under narration: `duck` = auto-dip under the voice; `low` = constant volume. |
 | `--music-volume <f64>` | `0.6` | Background music gain. Higher = louder; raise toward `1.0`+ for a stronger bed. |
-| `--video` | off | Render ALL scenes as AI video clips (Veo image-to-video). Cost depends on the video model/resolution (default Veo 3.1 Lite ≈ $0.05/sec at 720p). |
-| `--video-scenes <N>` | — | Render only the first N scenes as video; the rest stay Ken Burns stills (caps cost). |
+| `--video` | off | Request clips for every scene (silent Veo 3.1 Lite ≈ $0.03/sec at 720p). |
+| `--video-scenes <N>` | — | Animate the first N scenes, or the N highest-ranked shots with the director. |
 | `--video-resolution <res>` | tier (`720p`) | Video clip resolution: `720p` or `1080p` (case-insensitive; invalid values fail before generation). Defaults from the quality tier (`1080p` on `premium`). |
 | `--video-provider <openrouter\|local>` | `openrouter` | Route only video generation to OpenRouter or private local H3. |
 | `--video-base-url <origin>` | `http://127.0.0.1:8088` | Local H3 origin. |
@@ -452,7 +512,7 @@ Tier deltas: `--quality draft` swaps the script model to `anthropic/claude-haiku
 `google/gemini-3.1-flash-image` (Nano Banana 2, ~half the image cost), the judge to
 `google/gemini-3.1-flash-lite`, and turns scene validation off. `--quality premium` upgrades the
 script to `anthropic/claude-opus-4-8`, video to `google/veo-3.1-fast` at `1080p`
-(~$0.12/sec), and validation to 3 candidates/scene.
+(~$0.10/sec), and validation to 3 candidates/scene.
 
 Browse current speech models at `https://openrouter.ai/api/v1/models?output_modalities=speech`
 (TTS). Note OpenAI TTS voices (`alloy`, `nova`) differ from Gemini voices (`Kore`, `Charon`,
@@ -555,13 +615,13 @@ instead of rendering without captions.
 
 By default each scene is a still with a Ken Burns zoom (free). You can instead animate
 scenes into real AI video clips via Veo (image-to-video — the generated still is the first
-frame), at **~$0.05/sec** on the default `google/veo-3.1-lite`.
+frame), at **~$0.03/sec** on the default `google/veo-3.1-lite`.
 
 ```bash
-# Animate just the hook (cheapest way to add motion, ~$0.30)
+# Animate just the hook (~$0.18 for six seconds)
 reelmaestro --topic "octopus cognition" --video-scenes 1
 
-# Animate every scene (~$1.50 for a ~30s reel)
+# Animate every scene (~$0.90 for 30 billed seconds)
 reelmaestro --topic "octopus cognition" --video
 
 # Higher resolution / different model
@@ -570,7 +630,7 @@ reelmaestro --topic "..." --video --video-resolution 1080p --video-model google/
 
 - Cost scales with total video seconds. Each scene is billed at its clip length, clamped to
   Veo's 4–8s range. Reel Maestro prints an estimate before generating, e.g.
-  `→ generating 2 video scene(s) (google/veo-3.1-lite, ~12s ≈ $0.60) ...`.
+  `→ generating 2 video scene(s) (google/veo-3.1-lite, ~12s ≈ $0.36) ...`.
 - An unrecognized `--video-model` is estimated conservatively at $0.40/sec and the printed
   estimate is explicitly marked as a guess.
 - Generation is **non-fatal per scene**: if a clip fails (or the job times out), that scene

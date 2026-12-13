@@ -113,6 +113,7 @@ pub struct TierDefaults {
     pub text_model: &'static str,
     pub image_model: &'static str,
     pub judge_model: &'static str,
+    pub tts_model: &'static str,
     pub video_model: &'static str,
     pub video_resolution: &'static str,
     pub validate_scene: usize,
@@ -131,6 +132,7 @@ pub fn tier_defaults(q: Quality) -> TierDefaults {
             text_model: "anthropic/claude-haiku-4-5",
             image_model: "google/gemini-3.1-flash-image",
             judge_model: "google/gemini-3.1-flash-lite",
+            tts_model: "google/gemini-3.1-flash-tts-preview",
             video_model: "google/veo-3.1-lite",
             video_resolution: "720p",
             validate_scene: 0,
@@ -139,6 +141,7 @@ pub fn tier_defaults(q: Quality) -> TierDefaults {
             text_model: "anthropic/claude-sonnet-4-6",
             image_model: "google/gemini-3-pro-image",
             judge_model: "google/gemini-2.5-flash",
+            tts_model: "google/gemini-3.1-flash-tts-preview",
             video_model: "google/veo-3.1-lite",
             video_resolution: "720p",
             validate_scene: 2,
@@ -147,6 +150,7 @@ pub fn tier_defaults(q: Quality) -> TierDefaults {
             text_model: "anthropic/claude-opus-4-8",
             image_model: "google/gemini-3-pro-image",
             judge_model: "google/gemini-2.5-flash",
+            tts_model: "google/gemini-3.1-flash-tts-preview",
             video_model: "google/veo-3.1-fast",
             video_resolution: "1080p",
             validate_scene: 3,
@@ -154,31 +158,58 @@ pub fn tier_defaults(q: Quality) -> TierDefaults {
     }
 }
 
-/// Estimated video cost per second by model and resolution (July 2026 OpenRouter pricing:
-/// Veo 3.1 Lite $0.05/$0.08, Fast $0.10/$0.12, Standard $0.40; Wan 2.6 from $0.04; Seedance
-/// 2.0 Fast from ~$0.054, plain ~$0.067; Kling v3.0 from $0.126). An unrecognized model uses
-/// the highest known rate ($0.40/s) so the estimate is conservative; callers can label it as a
-/// guess with [`video_cost_is_guess`].
+fn director_defaults(q: Quality) -> TierDefaults {
+    let mut tier = tier_defaults(q);
+    tier.text_model = match q {
+        Quality::Draft => "anthropic/claude-haiku-5.5",
+        Quality::Standard => "anthropic/claude-sonnet-5.5",
+        Quality::Premium => "anthropic/claude-opus-5.5",
+    };
+    tier.judge_model = "google/gemini-4-neon";
+    if q == Quality::Draft {
+        tier.tts_model = "google/gemini-3.8-flash-lite-tts";
+    } else {
+        tier.tts_model = "google/gemini-3.8-flash-tts";
+        tier.image_model = "google/gemini-nano-banana-3";
+    }
+    tier
+}
+
+/// Silent output USD/s. Prefer an explicit catalog over the bundled estimates.
 pub fn video_cost_per_second(model: &str, resolution: &str) -> f64 {
     let hd = resolution.trim().starts_with("1080");
     if model == "local/minimax-h3" {
         0.0
+    } else if let Some(rate) = crate::catalog::rate(model, if hd { "1080p" } else { "720p" }) {
+        rate
     } else if model.contains("veo-3.1-lite") {
         if hd {
-            0.08
-        } else {
             0.05
+        } else {
+            0.03
         }
     } else if model.contains("veo-3.1-fast") {
         if hd {
-            0.12
-        } else {
             0.10
+        } else {
+            0.08
+        }
+    } else if model == "google/veo-3.1" {
+        0.20
+    } else if model == "google/gemini-omni-1.2-flash" {
+        // Only bundled-audio SKUs are published.
+        if hd {
+            0.104256
+        } else {
+            0.069504
         }
     } else if model.contains("veo") {
         0.40
     } else if model.contains("wan-2.6") {
         0.04
+    } else if model == "bytedance/seedance-2.5-flash" {
+        // Flash tops out at 720p, billed at 21,600 tokens/s × $7/M.
+        0.1512
     } else if model.contains("seedance-2.0-fast") {
         0.054
     } else if model.contains("seedance") {
@@ -193,6 +224,9 @@ pub fn video_cost_per_second(model: &str, resolution: &str) -> f64 {
 /// Whether a video-cost estimate uses the conservative unknown-model fallback.
 pub fn video_cost_is_guess(model: &str) -> bool {
     !(model == "local/minimax-h3"
+        || crate::catalog::rate(model, "720p").is_some()
+        || crate::catalog::rate(model, "1080p").is_some()
+        || model == "google/gemini-omni-1.2-flash"
         || model.contains("veo")
         || model.contains("wan-2.6")
         || model.contains("seedance")
@@ -434,7 +468,11 @@ impl Config {
             .quality
             .or_else(quality_from_env)
             .unwrap_or(Quality::Standard);
-        let tier = tier_defaults(quality);
+        let tier = if cli.director.is_some() {
+            director_defaults(quality)
+        } else {
+            tier_defaults(quality)
+        };
 
         let format = cli.format.or_else(format_from_env).unwrap_or(Format::Reel);
         let minutes = cli
@@ -450,7 +488,7 @@ impl Config {
             }
             _ => {}
         }
-        // Long-form defaults to Wan 2.6: cheaper per second than Veo Lite and its clips run up
+        // Long-form defaults to Wan 2.6: its clips run up
         // to 15s, so long scene windows aren't slow-motion-stretched. Reels keep the tier's
         // (Veo) pick; an explicit --video-model/env always wins over both.
         let tier_video_model = match format {
@@ -491,11 +529,7 @@ impl Config {
                 "REELMAESTRO_IMAGE_MODEL",
                 tier.image_model,
             ),
-            tts_model: pick(
-                &cli.tts_model,
-                "REELMAESTRO_TTS_MODEL",
-                "google/gemini-3.1-flash-tts-preview",
-            ),
+            tts_model: pick(&cli.tts_model, "REELMAESTRO_TTS_MODEL", tier.tts_model),
             music_model: pick(
                 &cli.music_model,
                 "REELMAESTRO_MUSIC_MODEL",
@@ -726,12 +760,51 @@ mod tests {
     }
 
     #[test]
+    fn director_tiers_keep_classic_video_and_upgrade_creative_models() {
+        for (quality, writer) in [
+            (Quality::Draft, "haiku"),
+            (Quality::Standard, "sonnet"),
+            (Quality::Premium, "opus"),
+        ] {
+            let classic = tier_defaults(quality);
+            let director = super::director_defaults(quality);
+            assert_eq!(classic.tts_model, "google/gemini-3.1-flash-tts-preview");
+            assert_eq!(director.video_model, classic.video_model);
+            assert_eq!(
+                director.text_model,
+                format!("anthropic/claude-{writer}-5.5")
+            );
+            assert_eq!(director.judge_model, "google/gemini-4-neon");
+            if quality == Quality::Draft {
+                assert_eq!(director.image_model, classic.image_model);
+                assert_eq!(director.tts_model, "google/gemini-3.8-flash-lite-tts");
+            } else {
+                assert_eq!(director.image_model, "google/gemini-nano-banana-3");
+                assert_eq!(director.tts_model, "google/gemini-3.8-flash-tts");
+            }
+        }
+    }
+
+    #[test]
     fn video_cost_tracks_model_and_resolution() {
-        assert_eq!(video_cost_per_second("google/veo-3.1-lite", "720p"), 0.05);
-        assert_eq!(video_cost_per_second("google/veo-3.1-lite", "1080p"), 0.08);
-        assert_eq!(video_cost_per_second("google/veo-3.1-fast", "720p"), 0.10);
-        assert_eq!(video_cost_per_second("google/veo-3.1-fast", "1080p"), 0.12);
-        assert_eq!(video_cost_per_second("google/veo-3.1", "720p"), 0.40);
+        assert_eq!(video_cost_per_second("google/veo-3.1-lite", "720p"), 0.03);
+        assert_eq!(video_cost_per_second("google/veo-3.1-lite", "1080p"), 0.05);
+        assert_eq!(video_cost_per_second("google/veo-3.1-fast", "720p"), 0.08);
+        assert_eq!(video_cost_per_second("google/veo-3.1-fast", "1080p"), 0.10);
+        assert_eq!(video_cost_per_second("google/veo-3.1", "720p"), 0.20);
+        assert_eq!(
+            video_cost_per_second("google/gemini-omni-1.2-flash", "720p"),
+            0.069504
+        );
+        assert_eq!(
+            video_cost_per_second("google/gemini-omni-1.2-flash", "1080p"),
+            0.104256
+        );
+        assert_eq!(
+            video_cost_per_second("bytedance/seedance-2.5-flash", "720p"),
+            0.1512
+        );
+        assert!(!video_cost_is_guess("bytedance/seedance-2.5-flash"));
         // The lower-cost non-Veo entries (fast checked before plain seedance).
         assert_eq!(video_cost_per_second("alibaba/wan-2.6", "720p"), 0.04);
         assert_eq!(
@@ -795,8 +868,8 @@ mod tests {
         assert_eq!(estimate.script, 0.03);
         assert_eq!(estimate.narration, 0.003);
         assert_eq!(estimate.images, 0.04);
-        assert_eq!(estimate.video, 0.4);
+        assert_eq!(estimate.video, 0.24);
         assert_eq!(estimate.music, 0.08);
-        assert!((estimate.total() - 0.553).abs() < f64::EPSILON);
+        assert!((estimate.total() - 0.393).abs() < f64::EPSILON);
     }
 }

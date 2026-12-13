@@ -113,6 +113,51 @@ fn estimate_is_keyless_side_effect_free_and_rejects_resume() {
 }
 
 #[test]
+fn director_reserves_only_requested_stages_and_respects_motion_budget() {
+    let dir = isolated_dir("director");
+    let estimate = |flags: &[&str]| {
+        let output = reelmaestro(&dir)
+            .args([
+                "--studio-estimate",
+                "--director",
+                "auto",
+                "--topic",
+                "morning coffee",
+                "--video-scenes",
+                "2",
+                "--score",
+                "--effects",
+                "--video-model",
+                "google/veo-3.1-lite",
+                "--video-resolution",
+                "720p",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let plan = estimate(&["--plan-only"]);
+    assert_eq!(plan["script_usd"], plan["total_usd"]);
+    let render = estimate(&["--hero-shot", "--motion-budget", "0.25"]);
+    assert_eq!(render["video_usd"], 0.25);
+    assert_eq!(render["music_usd"], 0.08);
+    assert_eq!(estimate(&["--motion-budget", "0.24"])["video_usd"], 0.0);
+    assert!(!reelmaestro(&dir)
+        .args(["--studio-estimate", "--effects"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn ordinary_execution_still_requires_a_key() {
     let dir = isolated_dir("ordinary");
     let output = reelmaestro(&dir)

@@ -9,7 +9,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{ensure, Context, Result};
 
 use crate::ffmpeg;
 use crate::openrouter::OpenRouter;
@@ -38,5 +38,43 @@ pub async fn synthesize(or: &OpenRouter, narration: &str, out: &Path, speed: f64
     let raw = out.with_file_name(format!("audio-raw.{}", speech.format));
     std::fs::write(&raw, &speech.bytes)?;
     ffmpeg::transcode_to_mp3(&raw, out, speech.format == "pcm", speed)?;
+    Ok(())
+}
+
+/// Decode one Gemini PCM take at the requested tempo. Time the unpadded WAV, then
+/// concatenate the matching padded WAVs losslessly before a single MP3 encode.
+pub fn stage_take(raw: &Path, timing: &Path, part: &Path, speed: f64, pause_ms: u32) -> Result<()> {
+    let tempo = if (speed - 1.0).abs() < 1e-6 {
+        String::new()
+    } else {
+        format!("atempo={speed},")
+    };
+    let silence = u64::from(pause_ms) * 24;
+    let graph = format!("[0:a]{tempo}asplit[t][a];[a]apad=pad_len={silence}[p]");
+    let out = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "s16le",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            "-i",
+        ])
+        .arg(raw)
+        .args(["-filter_complex", &graph, "-map", "[t]"])
+        .arg(timing)
+        .args(["-map", "[p]"])
+        .arg(part)
+        .output()
+        .context("could not launch ffmpeg to stage a voice take")?;
+    ensure!(
+        out.status.success(),
+        "ffmpeg voice take failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }

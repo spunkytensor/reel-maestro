@@ -51,7 +51,11 @@ cargo test render_smoke -- --ignored --nocapture
 cargo test music_mix_smoke -- --ignored --nocapture
 cargo test video_mode_smoke -- --ignored --nocapture
 cargo test end_card_smoke -- --ignored --nocapture
+cargo test performance_smoke -- --ignored
+cargo test soundscape_smoke -- --ignored
 ```
+
+Run `bash tests/director_benchmark.sh` after `cargo build` to compare offline estimates for five fixed stories. Set `CATALOG` to a saved OpenRouter snapshot for reproducible video prices. Compare identical inputs when evaluating a model change. For approved live comparisons, record all billed attempts, reviewer acceptance, and the reason for each rejection. Divide total spend by accepted videos. Do not treat the offline estimate as a quality measurement.
 
 End-to-end runs call paid model APIs. Only run them intentionally, with your own
 `OPENROUTER_API_KEY`, and note that they may incur charges.

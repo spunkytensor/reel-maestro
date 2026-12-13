@@ -312,6 +312,11 @@ test("plan validation rejects unsafe and invalid numeric input", async (t) => {
     { ...PLAN, maxCost: -1 },
     { ...PLAN, minutes: 0 },
     { ...PLAN, speed: -0.1 },
+    { ...PLAN, director: "classic" },
+    { ...PLAN, score: true },
+    { ...PLAN, effects: true },
+    { ...PLAN, director: "auto", score: "yes" },
+    { ...PLAN, director: "auto", audience: "invalid\nline" },
     { ...PLAN, prompt: "https://example.test/article" },
     { ...PLAN, unknown: true },
   ]) {
@@ -387,6 +392,31 @@ test("URL ingestion uses the bounded server fetch contract", async (t) => {
     title: "Fixture",
     text: "Extracted article",
   });
+});
+
+test("director replaces generated music with a score and preserves the ranked clip count", async (t) => {
+  const h = await harness();
+  t.after(() => h.app.close());
+  const session = await getSession(h.app);
+  const response = await request(h.app, session, "POST", "/api/plans", {
+    ...PLAN,
+    music: true,
+    director: "mystery",
+    score: true,
+    effects: true,
+    audience: "Coffee lovers",
+    advanced: { videoScenes: 2 },
+  });
+  assert.equal(response.statusCode, 200, response.body);
+  const args = (await logRecords(h.log)).find(
+    (entry) => entry.mode === "estimate",
+  )?.args;
+  assert.ok(args);
+  assert.equal(args[args.indexOf("--director") + 1], "mystery");
+  assert.equal(args[args.indexOf("--video-scenes") + 1], "2");
+  assert.ok(args.includes("--audience=Coffee lovers"));
+  assert.ok(args.includes("--effects") && args.includes("--score"));
+  assert.ok(!args.includes("--music-gen"));
 });
 
 test("uploaded text and media assets map only to constrained advanced argv", async (t) => {
@@ -788,6 +818,16 @@ test("library excludes symlinks, recognizes real outputs, and serves compliant r
   await writeFile(path.join(run, "youtube.mp4"), "0123456789");
   await writeFile(path.join(run, "reel.ass"), "captions");
   await writeFile(path.join(run, "scene-100.jpg"), "image");
+  await writeFile(
+    path.join(run, "director.json"),
+    JSON.stringify({
+      selected: "emotional",
+      treatments: [],
+      beats: [{ speaker: "Host", delivery: "warm" }],
+      private: "not for review",
+    }),
+  );
+  await writeFile(path.join(run, "score.wav"), "music");
   await writeFile(path.join(run, "audio.mp3"), "");
   await writeFile(outside, "secret");
   await symlink(outside, path.join(run, "poster.jpg"));
@@ -807,6 +847,10 @@ test("library excludes symlinks, recognizes real outputs, and serves compliant r
   assert.ok(names.includes("youtube.mp4"));
   assert.ok(names.includes("reel.ass"));
   assert.ok(names.includes("scene-100.jpg"));
+  assert.ok(names.includes("score.wav"));
+  assert.ok(!names.includes("director.json"));
+  assert.equal(object(detail.director).selected, "emotional");
+  assert.equal(object(detail.director).private, undefined);
   assert.ok(!names.includes("poster.jpg"));
   assert.equal(
     (

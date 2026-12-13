@@ -6,7 +6,9 @@
 
 mod assemble;
 mod captions;
+mod catalog;
 mod config;
+mod director;
 mod extract;
 mod ffmpeg;
 mod images;
@@ -14,8 +16,10 @@ mod metadata;
 mod model;
 mod music;
 mod openrouter;
+mod performance;
 mod revision;
 mod script;
+mod soundscape;
 mod studio;
 mod transcribe;
 mod tts;
@@ -33,6 +37,58 @@ use openrouter::OpenRouter;
 #[derive(Parser, Debug, Clone)]
 #[command(name = "reelmaestro", version, about)]
 pub struct Cli {
+    /// Plan story treatments, shot priorities, performances and sound cues.
+    #[arg(long, value_parser = ["auto", "mystery", "emotional", "documentary"])]
+    director: Option<String>,
+
+    /// Target audience for the story treatments.
+    #[arg(long, requires = "director", conflicts_with = "from")]
+    audience: Option<String>,
+
+    /// Save the screenplay and direction before generating media. Continue with --from.
+    #[arg(long, requires = "director", conflicts_with_all = ["from", "events_json"])]
+    plan_only: bool,
+
+    /// Audition three voices on the opening line and stop before full production.
+    #[arg(long, requires = "director", conflicts_with_all = ["plan_only", "no_narration", "events_json"])]
+    audition: bool,
+
+    /// JSON dictionary mapping displayed words to spoken pronunciations.
+    #[arg(long, requires = "director", conflicts_with = "from")]
+    pronunciations: Option<PathBuf>,
+
+    /// Generate an adaptive instrumental score through OpenRouter.
+    #[arg(long, requires = "director", conflicts_with_all = ["music", "music_gen", "music_action"])]
+    score: bool,
+
+    /// Render local ambience and Foley stems.
+    #[arg(long, requires = "director")]
+    effects: bool,
+
+    /// Limit estimated hosted motion spend in USD, in descending shot priority.
+    #[arg(long, requires = "director")]
+    motion_budget: Option<f64>,
+
+    /// Use Gemini Omni 1.2 Flash for the highest-ranked shot if the motion budget permits.
+    #[arg(long, requires = "director")]
+    hero_shot: bool,
+
+    /// Guide supported video models to the next still when cast and location match.
+    #[arg(long, requires = "director")]
+    match_cuts: bool,
+
+    /// Send one saved clip to OpenRouter for an Omni edit. Writes a separate candidate.
+    #[arg(long, requires_all=["from","video_scene_ids","video_model"],conflicts_with_all=["video","video_scenes","music_gen","score","audition","motion_budget","events_json"])]
+    edit_clip: Option<String>,
+
+    /// Download public OpenRouter model rates and capabilities to a JSON snapshot and exit.
+    #[arg(long, conflicts_with_all = ["catalog", "dry_run", "studio_estimate", "events_json", "revision_plan", "revision_execute", "revision_recover"])]
+    refresh_catalog: Option<PathBuf>,
+
+    /// Use a saved model catalog for estimates and clip lengths, without network access.
+    #[arg(long, conflicts_with_all = ["revision_plan", "revision_execute", "revision_recover"])]
+    catalog: Option<PathBuf>,
+
     /// Inspect a run read-only and print its normalized script, hashes, and outputs as JSON.
     #[arg(long, value_name = "RUN_DIR")]
     studio_inspect_run: Option<PathBuf>,
@@ -137,7 +193,7 @@ pub struct Cli {
     #[arg(long)]
     video: bool,
 
-    /// Render only the first N scenes as video clips; the rest stay Ken Burns stills.
+    /// Animate the first N scenes, or the N highest-priority shots with --director.
     #[arg(long)]
     video_scenes: Option<usize>,
 
@@ -406,7 +462,7 @@ fn preflight_cost_estimate(cli: &Cli, cfg: &Config) -> config::CostEstimate {
     let video_indices: Vec<usize> = (0..video_count).collect();
     let video_seconds = video::billed_seconds_for(&cfg.video_model, &durations, &video_indices);
 
-    config::estimate_run_cost(
+    let mut estimate = config::estimate_run_cost(
         &cfg.text_model,
         word_count,
         &cfg.image_model,
@@ -414,8 +470,27 @@ fn preflight_cost_estimate(cli: &Cli, cfg: &Config) -> config::CostEstimate {
         &cfg.video_model,
         &cfg.video_resolution,
         video_seconds,
-        cli.music_gen,
-    )
+        cli.music_gen || cli.score,
+    );
+    if cli.director.is_some() {
+        // Three extra planning stages, with one direction call per 16 scenes.
+        estimate.script +=
+            0.03 + config::script_cost(&cfg.text_model) * scene_count.div_ceil(16) as f64;
+        if !cfg.no_narration {
+            estimate.narration = estimate.narration.max(0.015 * minutes);
+        }
+        if cli.plan_only || cli.audition || cli.no_images {
+            estimate.images = 0.0;
+            estimate.music = 0.0;
+            estimate.video = 0.0;
+            if cli.plan_only {
+                estimate.narration = 0.0;
+            }
+        } else {
+            estimate.video = video::motion_estimate(cfg, cli, &durations, &video_indices);
+        }
+    }
+    estimate
 }
 
 /// The paid work a `--from` resume can still incur: only the stills that are missing from the
@@ -428,40 +503,46 @@ fn resume_cost_estimate(
     cfg: &Config,
     script: &model::Script,
     dir: &std::path::Path,
-    video_model: &str,
+    plan: Option<&director::Plan>,
 ) -> config::CostEstimate {
     let n = script.scenes.len();
     let candidates_per_scene = cfg.validate_scene.max(1);
     let image_count = images::missing_scenes(dir, n).len() * candidates_per_scene
         + usize::from(!dir.join("poster.jpg").exists());
-    let video_indices: Vec<usize> = if !cli.video_scene_ids.is_empty() {
-        cli.video_scene_ids
-            .iter()
-            .filter_map(|id| script.scenes.iter().position(|scene| &scene.id == id))
-            .collect()
-    } else {
-        let count = match cli.video_scenes {
-            Some(count) => count.min(n),
-            None if cli.video => n,
-            None => 0,
-        };
-        (0..count).collect()
-    };
-    let to_make: Vec<usize> = video_indices
-        .into_iter()
-        .filter(|&i| !dir.join(format!("scene-{i:02}.mp4")).exists())
-        .collect();
+    let video_indices = director::select(cli, script, plan);
     let total_s = ffmpeg::duration_s(&dir.join("audio.mp3")).unwrap_or(60.0);
     let durations = vec![total_s / n.max(1) as f64; n];
-    let video_seconds = video::billed_seconds_for(video_model, &durations, &to_make);
-
+    let narration = if cli.audition {
+        0.015
+    } else if !cfg.no_narration && !dir.join("audio.mp3").exists() {
+        let count = script.narration.split_whitespace().count();
+        if plan.is_some() {
+            0.015 * (count as f64 / config::WORDS_PER_MINUTE).max(1.0)
+        } else {
+            config::tts_cost(count)
+        }
+    } else {
+        0.0
+    };
     config::CostEstimate {
         script: 0.0,
-        narration: 0.0,
-        images: config::image_cost(&cfg.image_model) * image_count as f64,
-        video: config::video_cost_per_second(video_model, &cfg.video_resolution)
-            * video_seconds as f64,
-        music: if cli.music_gen || cli.music_action == Some(MusicAction::Regenerate) {
+        narration,
+        images: if cli.audition {
+            0.0
+        } else {
+            config::image_cost(&cfg.image_model) * image_count as f64
+        },
+        video: if cli.audition {
+            0.0
+        } else {
+            video::allocate(cfg, cli, &durations, &video_indices, Some(dir))
+                .iter()
+                .map(|shot| shot.cost)
+                .sum()
+        },
+        music: if !cli.audition
+            && (cli.score || cli.music_gen || cli.music_action == Some(MusicAction::Regenerate))
+        {
             config::music_cost()
         } else {
             0.0
@@ -533,9 +614,15 @@ pub(crate) enum ExportPreset {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     if !cli.no_dotenv {
         let _ = dotenvy::dotenv();
+    }
+    if let Some(path) = &cli.refresh_catalog {
+        return catalog::refresh(path).await;
+    }
+    if let Some(path) = &cli.catalog {
+        catalog::load(path)?;
     }
     if cli.studio_schema {
         studio::print_schema(Cli::command())?;
@@ -565,6 +652,14 @@ async fn main() -> Result<()> {
         revision::execute_fresh_events()?;
         return Ok(());
     }
+    if cli.director.is_none()
+        && cli
+            .from
+            .as_ref()
+            .is_some_and(|dir| dir.join("director.json").is_file())
+    {
+        cli.director = Some("auto".into());
+    }
     if let Err(e) = run(&cli).await {
         eprintln!("\nerror: {e:#}");
         std::process::exit(1);
@@ -583,12 +678,37 @@ async fn run(cli: &Cli) -> Result<()> {
         bail!("--speed must be between 0.5 and 2.0 (got {})", cli.speed);
     }
     let mut cfg = Config::load(cli)?;
+    if cli.motion_budget.is_some_and(|v| !v.is_finite() || v < 0.0) {
+        bail!("--motion-budget must be finite and nonnegative");
+    }
+    if (cli.hero_shot || cli.match_cuts || cli.edit_clip.is_some())
+        && cfg.video_provider == config::VideoProvider::Local
+    {
+        bail!("--hero-shot, --match-cuts and --edit-clip require OpenRouter video");
+    }
+    if cli.director.is_some()
+        && !cfg.no_narration
+        && !cli.plan_only
+        && !cli
+            .from
+            .as_ref()
+            .is_some_and(|p| p.join("audio.mp3").is_file())
+    {
+        performance::check_model(&cfg.tts_model)?;
+    }
+    if let Some(path) = &cli.pronunciations {
+        performance::read_dictionary(path)?;
+    }
     if cli.studio_estimate {
         studio::print_estimate(&preflight_cost_estimate(cli, &cfg))?;
         return Ok(());
     }
     if cfg.video_provider == config::VideoProvider::Local
         && cli.from.is_none()
+        && !cli.dry_run
+        && !cli.plan_only
+        && !cli.audition
+        && !cli.no_images
         && (cli.video || cli.video_scenes.is_some())
     {
         video::preflight_local(&cfg).await?;
@@ -615,6 +735,7 @@ async fn run(cli: &Cli) -> Result<()> {
 
     // 1. Script ---------------------------------------------------------------
     // Resume mode loads the prior run's script.json; fresh mode writes a new one.
+    let mut plan = None;
     let (mut script, dir) = if let Some(from) = &cli.from {
         let bytes = std::fs::read(from.join("script.json")).with_context(|| {
             format!(
@@ -633,7 +754,11 @@ async fn run(cli: &Cli) -> Result<()> {
     } else {
         println!("→ writing script ({}) ...", or.text_model);
         let yt = cfg.format == config::Format::Youtube;
-        let script = if let Some(topic) = &cli.topic {
+        let script = if cli.director.is_some() {
+            let (script, direction) = director::write(cli, &cfg, &or).await?;
+            plan = Some(direction);
+            script
+        } else if let Some(topic) = &cli.topic {
             if yt {
                 script::youtube_from_topic(&or, topic, cfg.minutes).await?
             } else {
@@ -684,7 +809,20 @@ async fn run(cli: &Cli) -> Result<()> {
         std::fs::create_dir_all(&dir)?;
         let mut script = script;
         script.ensure_scene_ids();
+        if let Some(direction) = &plan {
+            if let Some(path) = &cli.pronunciations {
+                std::fs::copy(path, dir.join("pronunciations.json"))?;
+            }
+            std::fs::write(
+                dir.join("director.json"),
+                serde_json::to_vec_pretty(direction)?,
+            )?;
+        }
         std::fs::write(dir.join("script.json"), serde_json::to_vec_pretty(&script)?)?;
+        if cli.plan_only {
+            println!("✓ done: {}", dir.join("director.json").display());
+            return Ok(());
+        }
         (script, dir)
     };
     // Advisory OS lock prevents native resumes and Studio workers from mutating the same writable
@@ -696,10 +834,16 @@ async fn run(cli: &Cli) -> Result<()> {
     script.normalize_entities();
     script.ensure_scene_ids();
     validate_stable_scene_args(cli, &script)?;
+    if resume && cli.director.is_some() {
+        plan = Some(director::Plan::load(&dir, &script)?);
+    }
+    let cache = std::env::var_os("REELMAESTRO_ASSET_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| cli.out.join(".assets"));
 
     // A local-video resume may intentionally have no OpenRouter credential. Fail locally before
     // any hosted stage if the run folder is incomplete instead of accidentally making a request.
-    if resume && cfg.api_key.is_empty() {
+    if resume && cfg.api_key.is_empty() && cli.edit_clip.is_none() {
         let missing_images = images::missing_scenes(&dir, script.scenes.len());
         if (!cfg.no_narration && !dir.join("audio.mp3").exists())
             || !dir.join("poster.jpg").exists()
@@ -707,8 +851,8 @@ async fn run(cli: &Cli) -> Result<()> {
         {
             bail!("this credential-free local resume is missing required hosted assets (audio, poster or scene stills); restore them or set OPENROUTER_API_KEY");
         }
-        if cli.music_gen {
-            bail!("--music-gen is a hosted stage and requires OPENROUTER_API_KEY");
+        if cli.music_gen || cli.score || cli.audition {
+            bail!("hosted audio requires OPENROUTER_API_KEY");
         }
     }
 
@@ -739,12 +883,25 @@ async fn run(cli: &Cli) -> Result<()> {
     cfg.apply_video_format(format);
     if cfg.video_provider == config::VideoProvider::Local
         && resume
-        && (cli.video || cli.video_scenes.is_some())
+        && !cli.dry_run
+        && !cli.audition
+        && (cli.video || cli.video_scenes.is_some() || !cli.video_scene_ids.is_empty())
     {
         video::preflight_local(&cfg).await?;
     }
     // The aspect the image/video APIs are asked for must track the effective format too.
     or.aspect = canvas.aspect_str().to_string();
+    if let Some(prompt) = &cli.edit_clip {
+        if cli.video_scene_ids.len() != 1 {
+            bail!("--edit-clip requires exactly one --video-scene-id");
+        }
+        let index = script
+            .scenes
+            .iter()
+            .position(|s| s.id == cli.video_scene_ids[0])
+            .context("unknown scene")?;
+        return video::edit(&or, &cfg, cli, &dir, index, prompt).await;
+    }
     // ...and so must the video-model default. On a `--from` resume that omits `--format`, the
     // config resolved the model from the (defaulted) reel format; re-derive the youtube default
     // (Wan) from the stored format so rehydrating a youtube preview with --video uses the same
@@ -763,7 +920,7 @@ async fn run(cli: &Cli) -> Result<()> {
         && enforce_cost_guard(
             cli,
             &cfg,
-            &resume_cost_estimate(cli, &cfg, &script, &dir, &or.video_model),
+            &resume_cost_estimate(cli, &cfg, &script, &dir, plan.as_ref()),
         )?
     {
         return Ok(());
@@ -788,6 +945,12 @@ async fn run(cli: &Cli) -> Result<()> {
     // synthesized and timed; the preview TTS occasionally truncates a longer narration, so we detect
     // that via whisper coverage and re-synthesize, keeping the most complete take (so audio.mp3 and
     // words.json always describe the same audio).
+    if cli.audition {
+        let line = &script.scenes.first().context("no opening scene")?.line;
+        performance::audition(&or, line, &dir).await?;
+        println!("✓ auditions: {}", dir.display());
+        return Ok(());
+    }
     let audio = dir.join("audio.mp3");
     let words_path = dir.join("words.json");
     let words: Vec<model::WordTiming> = if resume && audio.exists() {
@@ -823,6 +986,18 @@ async fn run(cli: &Cli) -> Result<()> {
         println!("→ no narration: building silent {total:.1}s timeline ...");
         ffmpeg::silent_track(&audio, total)?;
         Vec::new()
+    } else if let Some(direction) = &plan {
+        println!("→ synthesizing narration ({}) ...", or.tts_model);
+        performance::narrate(
+            &or,
+            &cfg,
+            &script,
+            &direction.beats,
+            &dir,
+            &cache,
+            cli.speed,
+        )
+        .await?
     } else {
         // Synthesize the WHOLE narration in one TTS call — this keeps a single consistent voice
         // for the entire video. (Generative TTS like Gemini re-samples the speaker on each
@@ -857,6 +1032,13 @@ async fn run(cli: &Cli) -> Result<()> {
 
     // 4. Images ---------------------------------------------------------------
     // Resume reuses previewed stills and regenerates only any deleted/missing scene images.
+    if plan.is_some()
+        && !cli.no_consistency
+        && (!script.characters.is_empty() || !script.locations.is_empty())
+    {
+        std::fs::create_dir_all(&cache)?;
+        or.reference_cache = Some(cache.clone());
+    }
     let images: Vec<PathBuf> = if resume {
         images::generate(
             &or,
@@ -928,25 +1110,15 @@ async fn run(cli: &Cli) -> Result<()> {
 
     // 5. Video scenes (optional, non-fatal) -----------------------------------
     let durations = assemble::scene_durations(&script.scenes, &words, &audio)?;
-    let video_indices: Vec<usize> = if !cli.video_scene_ids.is_empty() {
-        cli.video_scene_ids
-            .iter()
-            .map(|id| {
-                script
-                    .scenes
-                    .iter()
-                    .position(|scene| &scene.id == id)
-                    .ok_or_else(|| anyhow::anyhow!("unknown --video-scene-id {id:?}"))
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        let count = match cli.video_scenes {
-            Some(n) => n.min(script.scenes.len()),
-            None if cli.video => script.scenes.len(),
-            None => 0,
-        };
-        (0..count).collect()
-    };
+    let ranked = director::select(cli, &script, plan.as_ref());
+    let shots = video::allocate(&cfg, cli, &durations, &ranked, Some(&dir));
+    if plan.is_some() {
+        std::fs::write(
+            dir.join("timeline.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({"durations":durations,"shots":shots}))?,
+        )?;
+    }
+    let video_indices: Vec<_> = shots.iter().map(|s| s.index).collect();
     let clips = if !video_indices.is_empty() {
         // Only scenes whose clip is missing get (re)generated and billed; existing scene-NN.mp4
         // clips are reused (delete one to regenerate just that scene). Estimate the real cost.
@@ -958,7 +1130,7 @@ async fn run(cli: &Cli) -> Result<()> {
         if to_make.is_empty() {
             println!("→ reusing {} existing video clip(s)", video_indices.len());
         } else {
-            let secs = video::billed_seconds_for(&or.video_model, &durations, &to_make);
+            let secs: u32 = shots.iter().map(|s| s.seconds).sum();
             let reused = video_indices.len() - to_make.len();
             let reuse_note = if reused > 0 {
                 format!(", reusing {reused}")
@@ -976,7 +1148,7 @@ async fn run(cli: &Cli) -> Result<()> {
                 "→ generating {} video scene(s){reuse_note} ({}, ~{secs}s ≈ ${:.2}){estimate_note} ...",
                 to_make.len(),
                 or.video_model,
-                if cfg.video_provider == config::VideoProvider::Local { 0.0 } else { secs as f64 * config::video_cost_per_second(&or.video_model, &cfg.video_resolution) }
+                shots.iter().map(|s|s.cost).sum::<f64>()
             );
         }
         video::generate(
@@ -986,7 +1158,7 @@ async fn run(cli: &Cli) -> Result<()> {
             &script.locations,
             &images,
             &durations,
-            &video_indices,
+            &shots,
             &cfg.video_resolution,
             &dir,
             &cfg,
@@ -999,6 +1171,7 @@ async fn run(cli: &Cli) -> Result<()> {
     // 6. Soundtrack (optional, non-fatal) -------------------------------------
     // On resume, reuse the preview's soundtrack unless a new one was explicitly requested.
     let music = match cli.music_action {
+        None if cli.score => None,
         Some(MusicAction::Remove) => None,
         Some(MusicAction::Keep) => existing_music(&dir),
         Some(MusicAction::Regenerate) => {
@@ -1006,6 +1179,21 @@ async fn run(cli: &Cli) -> Result<()> {
         }
         None if resume && cli.music.is_none() && !cli.music_gen => existing_music(&dir),
         None => resolve_music(cli, &or, &script.music_prompt, &dir, false).await,
+    };
+    let music = if let Some(direction) = &plan {
+        soundscape::render(
+            &or,
+            &dir,
+            &direction.beats,
+            &durations,
+            music.as_deref(),
+            cli.score,
+            cli.effects || direction.effects,
+            &cache,
+        )
+        .await?
+    } else {
+        music
     };
 
     // 7. Assemble -------------------------------------------------------------

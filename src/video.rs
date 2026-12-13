@@ -22,13 +22,130 @@ use crate::openrouter::{self, OpenRouter};
 /// running up cost) while still overlapping the slow video generations.
 const MAX_CONCURRENT: usize = 4;
 
+#[derive(serde::Serialize)]
+pub struct Shot {
+    pub index: usize,
+    pub seconds: u32,
+    pub cost: f64,
+    model: String,
+    review: bool,
+    match_cut: bool,
+}
+
+pub fn allocate(
+    cfg: &Config,
+    cli: &crate::Cli,
+    durations: &[f64],
+    ranked: &[usize],
+    dir: Option<&Path>,
+) -> Vec<Shot> {
+    let mut remaining = cli.motion_budget.unwrap_or(f64::INFINITY);
+    let mut shots = Vec::new();
+    for (rank, &index) in ranked.iter().enumerate() {
+        let reuse = dir.is_some_and(|d| d.join(format!("scene-{index:02}.mp4")).is_file());
+        let hero = (cli.hero_shot && rank == 0 && cfg.video_provider == VideoProvider::Openrouter)
+            .then_some("google/gemini-omni-1.2-flash");
+        for model in hero.into_iter().chain([cfg.video_model.as_str()]) {
+            let seconds = if reuse {
+                0
+            } else {
+                snap_duration(model, durations[index])
+            };
+            let review = seconds > 0
+                && cli.director.is_some()
+                && cfg.validate_scene >= 2
+                && cfg.video_provider == VideoProvider::Openrouter;
+            let cost = seconds as f64
+                * crate::config::video_cost_per_second(model, &cfg.video_resolution)
+                + if review { 0.01 } else { 0.0 };
+            if cost <= remaining + 1e-9 {
+                shots.push(Shot {
+                    index,
+                    seconds,
+                    cost,
+                    model: model.to_owned(),
+                    review,
+                    match_cut: cli.match_cuts
+                        && (model.starts_with("google/veo-3.1")
+                            || model.starts_with("google/gemini-omni")
+                            || model.starts_with("bytedance/seedance-2")),
+                });
+                remaining -= cost;
+                break;
+            }
+        }
+    }
+    shots
+}
+
+pub fn motion_estimate(cfg: &Config, cli: &crate::Cli, durations: &[f64], ranked: &[usize]) -> f64 {
+    allocate(cfg, cli, durations, ranked, None)
+        .iter()
+        .map(|s| s.cost)
+        .sum()
+}
+
+async fn review_clip(
+    or: &OpenRouter,
+    path: &Path,
+    reference: &str,
+    prompt: &str,
+) -> anyhow::Result<bool> {
+    use serde_json::json;
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Review {
+        usable: bool,
+        reason: String,
+    }
+    let mut frames = vec![("Approved still".to_owned(), reference.to_owned())];
+    let duration = crate::ffmpeg::duration_s(path)?;
+    for fraction in [0.25, 0.55, 0.9] {
+        let frame = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-ss",
+                &(duration * fraction).to_string(),
+                "-i",
+            ])
+            .arg(path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=384:-2",
+                "-c:v",
+                "mjpeg",
+                "-f",
+                "image2pipe",
+                "-",
+            ])
+            .output()?;
+        anyhow::ensure!(
+            frame.status.success() && !frame.stdout.is_empty(),
+            "could not sample clip"
+        );
+        frames.push((
+            format!("Clip at {fraction}"),
+            openrouter::data_url_from_image(&frame.stdout),
+        ));
+    }
+    let verdict:Review=or.judge_json("Compare the ordered frames with the approved still and requested action. Reject only obvious identity changes, broken anatomy, impossible movement or unrelated cuts. Give a short reason.",prompt,&frames,"clip_review",json!({"type":"object","additionalProperties":false,"properties":{"usable":{"type":"boolean"},"reason":{"type":"string"}},"required":["usable","reason"]})).await?;
+    std::fs::write(
+        path.with_extension("review.json"),
+        serde_json::to_vec_pretty(&verdict)?,
+    )?;
+    Ok(verdict.usable)
+}
+
 /// Veo 3.1 accepts at most three image ingredients per video request.
 const MAX_REFERENCE_IMAGES: usize = 3;
 
 /// Recurring Veo failure modes worth suppressing on every clip. Sent through OpenRouter's
 /// provider passthrough (Veo has no top-level negative-prompt field); the submit falls back to
 /// omitting it if the provider rejects the passthrough.
-const NEGATIVE_PROMPT: &str = "text, captions, subtitles, watermark, logo, morphing, warping, \
+pub const NEGATIVE_PROMPT: &str = "text, captions, subtitles, watermark, logo, morphing, warping, \
      extra limbs, distorted face, flickering";
 
 /// Generic motion used when the scriptwriter provided no `motion_prompt` (older `script.json`
@@ -48,26 +165,20 @@ pub async fn generate(
     locations: &[Entity],
     images: &[PathBuf],
     durations: &[f64],
-    selected: &[usize],
+    shots: &[Shot],
     resolution: &str,
     dir: &Path,
     cfg: &Config,
 ) -> Vec<Option<PathBuf>> {
-    let jobs: Vec<usize> = selected
-        .iter()
-        .copied()
-        .filter(|&index| index < scenes.len())
-        .collect();
-    let selected: std::collections::HashSet<usize> = jobs.iter().copied().collect();
-
     if cfg.video_provider == VideoProvider::Local {
+        let selected: std::collections::HashSet<usize> = shots.iter().map(|s| s.index).collect();
         let mut out: Vec<Option<PathBuf>> = (0..scenes.len())
             .map(|i| {
                 let path = dir.join(format!("scene-{i:02}.mp4"));
                 (selected.contains(&i) && path.exists()).then_some(path)
             })
             .collect();
-        for i in jobs {
+        for i in shots.iter().map(|s| s.index) {
             let path = dir.join(format!("scene-{i:02}.mp4"));
             if path.exists() {
                 println!("  scene {i}: reusing existing clip");
@@ -101,18 +212,12 @@ pub async fn generate(
         return out;
     }
 
-    // Veo's negativePrompt rides a Veo-specific provider passthrough; skip it entirely for a
-    // non-Veo --video-model override rather than send a field its provider never defined.
-    let negative = or
-        .video_model
-        .starts_with("google/veo")
-        .then_some(NEGATIVE_PROMPT);
-
     // Fan the jobs out concurrently (up to MAX_CONCURRENT) and collect (scene index, result)
     // pairs. `buffer_unordered` lets fast clips complete without waiting on slow ones, so we
     // carry the index through to re-sort into scene order afterward.
-    let made: Vec<(usize, Option<PathBuf>)> = stream::iter(jobs)
-        .map(|i| async move {
+    let made: Vec<(usize, Option<PathBuf>)> = stream::iter(shots)
+        .map(|shot| async move {
+            let i=shot.index;
             // Reuse a clip already on disk instead of paying to regenerate it. This is what makes
             // selective regeneration work: delete just the scene-NN.mp4 you dislike, re-run with
             // --video, and only that one is regenerated (the rest are reused as-is). Mirrors how
@@ -123,7 +228,9 @@ pub async fn generate(
                 return (i, Some(path));
             }
             // Size the clip up to the scene's window, within the model's accepted lengths.
-            let duration = snap_duration(&or.video_model, durations[i]);
+            let mut or=or.clone();
+            or.video_model.clone_from(&shot.model);
+            let duration = shot.seconds;
             let prompt = build_video_prompt(&scenes[i], characters, locations);
             // Use the already-generated still as the first frame (image-to-video) so the clip
             // animates the exact image the user previewed. A read failure just drops the frame.
@@ -134,20 +241,31 @@ pub async fn generate(
             // fallback — if the judged first frame is rejected (e.g. Veo's person/face filter),
             // these keep the characters anchored instead of letting Veo reinvent them.
             let reference_urls = character_reference_urls(&scenes[i], dir);
-
-            match or
-                .generate_video(
-                    &prompt,
-                    frame.as_deref(),
-                    &reference_urls,
-                    duration,
-                    resolution,
-                    negative,
-                )
-                .await
+            let last = scenes.get(i+1)
+                .filter(|next| shot.match_cut && !next.location_id.is_empty() && next.location_id==scenes[i].location_id && next.cast_ids==scenes[i].cast_ids)
+                .and_then(|_|std::fs::read(&images[i+1]).ok())
+                .map(|bytes|openrouter::data_url_from_image(&bytes));
+            let source=match (frame.as_deref(),last.as_deref()) {
+                (Some(first),Some(last))=>openrouter::VideoSource::Match{first,last},
+                (first,_)=>openrouter::VideoSource::Still{first,references:&reference_urls},
+            };
+            match or.generate_video(&prompt,source,duration,resolution).await
             {
                 Ok(bytes) => match std::fs::write(&path, &bytes) {
-                    Ok(()) => (i, Some(path)),
+                    Ok(()) => {
+                        if let (true,Some(reference))=(shot.review,frame.as_deref()) {
+                            match review_clip(&or,&path,reference,&prompt).await {
+                                Ok(false)=>{
+                                    eprintln!("  scene {i}: review rejected clip; using approved still");
+                                    if let Err(err)=std::fs::rename(&path,path.with_extension("rejected.mp4")){eprintln!("  failed to archive clip: {err}");}
+                                    return (i,None);
+                                }
+                                Err(err)=>eprintln!("  scene {i}: clip review unavailable ({err}); keeping clip"),
+                                Ok(true)=>{}
+                            }
+                        }
+                        (i,Some(path))
+                    },
                     Err(e) => {
                         eprintln!("  scene {i}: writing clip failed ({e}); using still");
                         (i, None)
@@ -169,6 +287,72 @@ pub async fn generate(
         out[i] = clip;
     }
     out
+}
+
+/// A targeted edit produces a separate candidate without replacing the approved clip.
+pub async fn edit(
+    or: &OpenRouter,
+    cfg: &Config,
+    cli: &crate::Cli,
+    dir: &Path,
+    index: usize,
+    prompt: &str,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use base64::Engine;
+    ensure!(
+        cfg.video_provider == VideoProvider::Openrouter
+            && or.video_model == "google/gemini-omni-1.2-flash",
+        "clip editing requires --video-model google/gemini-omni-1.2-flash via OpenRouter"
+    );
+    ensure!(!prompt.trim().is_empty(), "empty edit instruction");
+    let path = dir.join(format!("scene-{index:02}.mp4"));
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "expected a regular clip file"
+    );
+    let destination = path.with_extension("edited.mp4");
+    ensure!(
+        !destination.try_exists()?,
+        "move the existing edit before requesting another one"
+    );
+    let duration = crate::ffmpeg::duration_s(&path)?;
+    ensure!(
+        (2.95..=15.05).contains(&duration),
+        "Omni edits require a 3–15 second clip"
+    );
+    let seconds = snap_duration(&or.video_model, duration);
+    let cost = crate::config::CostEstimate {
+        script: 0.,
+        narration: 0.,
+        images: 0.,
+        music: 0.,
+        video: seconds as f64
+            * crate::config::video_cost_per_second(&or.video_model, &cfg.video_resolution),
+    };
+    if crate::enforce_cost_guard(cli, cfg, &cost)? {
+        return Ok(());
+    }
+    ensure!(
+        !cfg.api_key.is_empty(),
+        "clip editing requires OPENROUTER_API_KEY"
+    );
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(path)?);
+    let url = format!("data:video/mp4;base64,{data}");
+    let bytes = or
+        .generate_video(
+            prompt,
+            openrouter::VideoSource::Edit(&url),
+            seconds,
+            &cfg.video_resolution,
+        )
+        .await?;
+    let tmp = destination.with_extension("part.mp4");
+    std::fs::write(&tmp, bytes)?;
+    crate::ffmpeg::duration_s(&tmp)?;
+    std::fs::rename(tmp, &destination)?;
+    println!("✓ done: {}", destination.display());
+    Ok(())
 }
 
 /// Assemble the motion prompt for one clip. Pure (no I/O) so the composition is unit-testable.
@@ -274,6 +458,10 @@ pub enum ClipLengths {
 pub fn clip_lengths(model: &str) -> ClipLengths {
     if model == "local/minimax-h3" {
         ClipLengths::Discrete(&[5, 10])
+    } else if model.starts_with("google/gemini-omni") {
+        ClipLengths::Range { min: 3, max: 15 }
+    } else if model == "bytedance/seedance-2.5-flash" {
+        ClipLengths::Range { min: 4, max: 30 }
     } else if model.contains("wan-2.6") || model.contains("seedance") {
         ClipLengths::Range { min: 2, max: 15 }
     } else if model.contains("kling") {
@@ -301,6 +489,15 @@ fn snap_duration(model: &str, d: f64) -> u32 {
     // Round the (possibly fractional) window up to whole seconds, flooring at 0 to avoid a
     // negative-to-u32 wrap.
     let want = d.ceil().max(0.0) as u32;
+    if model != "local/minimax-h3" {
+        if let Some(supported) = crate::catalog::durations(model) {
+            return supported
+                .iter()
+                .copied()
+                .find(|&s| s >= want)
+                .unwrap_or_else(|| *supported.last().unwrap());
+        }
+    }
     match clip_lengths(model) {
         ClipLengths::Discrete(supported) => supported
             .iter()

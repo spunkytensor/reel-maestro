@@ -15,7 +15,7 @@ const MAX_SCAN_DEPTH = 6;
 const MAX_SCAN_DIRECTORIES = 5_000;
 const MAX_DIRECTORY_ENTRIES = 10_000;
 const SAFE_FILE =
-  /^(?:poster\.jpg|reel(?:-video)?\.mp4|youtube\.mp4|audio\.mp3|mix\.m4a|music\.(?:wav|mp3)|captions\.(?:ass|srt|vtt)|reel\.ass|words\.json|(?:metadata|youtube)\.md|scene-\d{2,}\.(?:jpg|png|mp4)|segment-\d{2,}\.(?:ass|mp4)|chapter-\d{2,}\.mp3)$/;
+  /^(?:poster\.jpg|reel(?:-video)?\.mp4|youtube\.mp4|audio\.mp3|mix\.m4a|music\.(?:wav|mp3)|(?:score|ambience|effects)\.wav|captions\.(?:ass|srt|vtt)|reel\.ass|words\.json|(?:metadata|youtube)\.md|scene-\d{2,}\.(?:jpg|png|mp4)|segment-\d{2,}\.(?:ass|mp4)|chapter-\d{2,}\.mp3)$/;
 const FINAL_VIDEOS = ["reel-video.mp4", "youtube.mp4", "reel.mp4"];
 export const MIME: Readonly<Record<string, string>> = {
   ".ass": "text/x-ssa; charset=utf-8",
@@ -317,9 +317,16 @@ export class Library {
       const sourceFingerprint = full
         ? await directoryFingerprint(directory, names)
         : "";
+      const director =
+        full && video && names.includes("director.json")
+          ? await jsonFile(path.join(directory, "director.json"))
+              .then(parseDirector)
+              .catch(() => undefined)
+          : undefined;
       return {
         id,
         title,
+        director,
         format: script.format === "youtube" ? "youtube" : "reel",
         status: video
           ? "complete"
@@ -427,6 +434,62 @@ function parseChapters(value: unknown): Chapter[] {
     });
   }
   return chapters;
+}
+function parseDirector(data: JsonObject): RunDetail["director"] {
+  if (
+    !text(data.selected) ||
+    !Array.isArray(data.treatments) ||
+    !Array.isArray(data.beats)
+  )
+    return;
+  return {
+    selected: text(data.selected),
+    rationale: text(data.rationale),
+    treatments: data.treatments.slice(0, 10).flatMap((value) => {
+      const item = object(value);
+      return item
+        ? [
+            {
+              style: text(item.style),
+              hook: text(item.hook),
+              arc: text(item.arc),
+            },
+          ]
+        : [];
+    }),
+    beats: data.beats.slice(0, 500).flatMap((value) => {
+      const beat = object(value);
+      if (!beat) return [];
+      const effect = text(beat.effect);
+      return [
+        {
+          id: text(beat.id),
+          voice: [
+            text(beat.speaker),
+            text(beat.delivery),
+            typeof beat.pause_ms === "number" && `${beat.pause_ms} ms pause`,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          camera: [
+            text(beat.camera),
+            typeof beat.priority === "number" && `priority ${beat.priority}`,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+          sound: [
+            text(beat.music),
+            text(beat.ambience),
+            effect && typeof beat.effect_percent === "number"
+              ? `${effect} at ${beat.effect_percent}%`
+              : effect,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        },
+      ];
+    }),
+  };
 }
 function parseEntities(
   value: unknown,

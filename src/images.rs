@@ -783,7 +783,10 @@ async fn build_character_ref(
         &prompt_b,
         &[],
         None,
-        &[],
+        &[Reference {
+            label: "Front portrait of the same subject".into(),
+            data_url: urls[0].clone(),
+        }],
         false,
         "",
         canvas,
@@ -979,10 +982,35 @@ async fn generate_one(
         .map(|r| (format!("Reference image — {}", r.label), r.data_url.clone()))
         .collect();
 
+    // Only reference sheets are reusable. A fresh scene candidate must remain independent.
+    let cache = or.reference_cache.as_ref().filter(|_| !style).map(|dir| {
+        use sha2::{Digest, Sha256};
+        let key = serde_json::to_vec(&(&or.image_model, &or.aspect, &prompt, &labeled)).unwrap();
+        use base64::Engine;
+        let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(key));
+        dir.join(format!("{digest}.image"))
+    });
+    if let Some(hit) = cache
+        .as_ref()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|bytes| crop_to_aspect(&bytes, canvas).ok())
+    {
+        return Some(hit);
+    }
     for attempt in 1..=MAX_ATTEMPTS {
         match or.generate_image(&prompt, &labeled).await {
             Ok(bytes) => match crop_to_aspect(&bytes, canvas) {
-                Ok(img) => return Some(img),
+                Ok(img) => {
+                    if let Some(path) = &cache {
+                        let tmp = path.with_extension(format!("{}.part", std::process::id()));
+                        if let Err(err) =
+                            std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(tmp, path))
+                        {
+                            eprintln!("  reference cache write failed: {err}");
+                        }
+                    }
+                    return Some(img);
+                }
                 Err(e) => {
                     eprintln!("  {label}: decode/crop failed (try {attempt}/{MAX_ATTEMPTS}): {e}")
                 }

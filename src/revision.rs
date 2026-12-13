@@ -196,8 +196,21 @@ fn make_plan(mut request: RevisionRequest) -> Result<RevisionPlan> {
     validate_script(&desired)?;
     request.script = Some(desired.clone());
 
-    let cli = parse_revision_args(&source, &request.arguments, true, manifest.as_ref())?;
+    let mut cli = parse_revision_args(&source, &request.arguments, true, manifest.as_ref())?;
     validate_scene_flags(&cli, &desired)?;
+    if cli.video || cli.video_scenes.is_some() {
+        let plan = if source.join("director.json").is_file() {
+            Some(crate::director::Plan::load(&source, &desired)?)
+        } else {
+            None
+        };
+        cli.video_scene_ids = crate::director::select(&cli, &desired, plan.as_ref())
+            .into_iter()
+            .map(|i| desired.scenes[i].id.clone())
+            .collect();
+        cli.video = false;
+        cli.video_scenes = None;
+    }
     let mut cfg = Config::load(&cli)?;
     cfg.format = if desired.format == "youtube" {
         config::Format::Youtube
@@ -267,6 +280,19 @@ fn parse_revision_args(
     manifest: Option<&RunManifest>,
 ) -> Result<Cli> {
     const FORBIDDEN: &[&str] = &[
+        "--refresh-catalog",
+        "--catalog",
+        "--director",
+        "--audience",
+        "--score",
+        "--effects",
+        "--hero-shot",
+        "--match-cuts",
+        "--edit-clip",
+        "--motion-budget",
+        "--pronunciations",
+        "--plan-only",
+        "--audition",
         "--topic",
         "--brief",
         "--script",
@@ -302,6 +328,9 @@ fn parse_revision_args(
     cli.studio_estimate = planning;
     if let Some(manifest) = manifest {
         inherit_parent_config(&mut cli, args, manifest)?;
+    }
+    if source.join("director.json").is_file() {
+        cli.director = Some("auto".into());
     }
     Ok(cli)
 }
@@ -780,6 +809,20 @@ fn build_actions(
     manifest: Option<&RunManifest>,
 ) -> Result<(Vec<ArtifactAction>, PlanCost, Vec<String>)> {
     let mut actions = Vec::new();
+    if cli.director.is_some() {
+        for name in ["director.json", "pronunciations.json"] {
+            if source.join(name).is_file() {
+                actions.push(action(
+                    name,
+                    ActionKind::Reuse,
+                    "directed_production",
+                    Some(name),
+                    Some(name),
+                    BTreeMap::new(),
+                ));
+            }
+        }
+    }
     let prior_by_id: HashMap<&str, (usize, &Scene)> = prior
         .scenes
         .iter()
@@ -790,6 +833,12 @@ fn build_actions(
     let previous_config = manifest.map(|m| &m.config);
     let spoken_changed = prior.narration != desired.narration
         || prior.narrator_gender != desired.narrator_gender
+        || (cli.director.is_some()
+            && !prior
+                .scenes
+                .iter()
+                .map(|s| (&s.id, &s.line))
+                .eq(desired.scenes.iter().map(|s| (&s.id, &s.line))))
         || previous_config.is_some_and(|old| {
             old["voice"] != current_config["voice"]
                 || old["tts_model"] != current_config["tts_model"]
@@ -896,19 +945,7 @@ fn build_actions(
         .iter()
         .map(String::as_str)
         .collect();
-    let selected: BTreeSet<&str> = if !cli.video_scene_ids.is_empty() {
-        cli.video_scene_ids.iter().map(String::as_str).collect()
-    } else {
-        let count = cli
-            .video_scenes
-            .unwrap_or(if cli.video { desired.scenes.len() } else { 0 });
-        desired
-            .scenes
-            .iter()
-            .take(count)
-            .map(|s| s.id.as_str())
-            .collect()
-    };
+    let selected: BTreeSet<&str> = cli.video_scene_ids.iter().map(String::as_str).collect();
     let mut generated_images = 0;
     let mut generated_video = 0;
     for (new_index, scene) in desired.scenes.iter().enumerate() {
@@ -1206,7 +1243,12 @@ fn build_actions(
     ));
 
     let narration = if audio_kind == ActionKind::Generate && !cfg.no_narration {
-        config::tts_cost(desired.narration.split_whitespace().count())
+        let words = desired.narration.split_whitespace().count();
+        if cli.director.is_some() {
+            0.015 * (words as f64 / config::WORDS_PER_MINUTE).max(1.0)
+        } else {
+            config::tts_cost(words)
+        }
     } else {
         0.0
     };
@@ -1218,6 +1260,11 @@ fn build_actions(
         0.0
     } else {
         config::video_cost_per_second(&cfg.video_model, &cfg.video_resolution) * video_seconds
+            + if cli.director.is_some() && cfg.validate_scene >= 2 {
+                0.01 * generated_video as f64
+            } else {
+                0.0
+            }
     };
     let music = if music_kind == ActionKind::Generate {
         config::music_cost()
@@ -1500,6 +1547,10 @@ fn execute_inner(plan: &RevisionPlan, _recovering: bool, events: &mut Events<'_>
         &work.join("script.json"),
         plan.request.script.as_ref().unwrap(),
     )?;
+    if work.join("director.json").is_file() {
+        let direction = crate::director::Plan::load(&work, plan.request.script.as_ref().unwrap())?;
+        atomic_json(&work.join("director.json"), &direction)?;
+    }
     atomic_json(&work.join(PLAN_COPY), plan)?;
     write_execution_state(&work, plan, "prepared")?;
     events.emit("copying", "completed", None, None, None);

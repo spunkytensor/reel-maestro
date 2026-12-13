@@ -26,7 +26,9 @@ export function AdvancedControls({
   onChange,
   onBusyChange,
   revision = false,
+  directed = false,
 }: {
+  directed?: boolean;
   value?: AdvancedOptions;
   onChange: (value: AdvancedOptions) => void;
   onBusyChange?: (busy: boolean) => void;
@@ -176,7 +178,9 @@ export function AdvancedControls({
         <summary className="label">Timing and finishing</summary>
         <div className="list">
           {numberFields
-            .filter(([key]) => !revision || key !== "videoScenes")
+            .filter(
+              ([key]) => (!revision && !directed) || key !== "videoScenes",
+            )
             .map(([key, label, min, max, step]) => (
               <Item label={label} key={key}>
                 <input

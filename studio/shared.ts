@@ -38,6 +38,12 @@ export type Artifact = {
   kind: "video" | "image" | "audio" | "captions" | "document";
 };
 export type RunDetail = RunSummary & {
+  director?: {
+    selected: string;
+    rationale: string;
+    treatments: { style: string; hook: string; arc: string }[];
+    beats: { id: string; voice: string; camera: string; sound: string }[];
+  };
   scenes: Scene[];
   narration: string;
   musicPrompt: string;
@@ -53,6 +59,10 @@ export type RunDetail = RunSummary & {
 };
 
 export type PlanInput = {
+  director?: "auto" | "mystery" | "emotional" | "documentary";
+  audience?: string;
+  score?: boolean;
+  effects?: boolean;
   prompt: string;
   source: "topic" | "script" | "brief" | "url";
   sourceAssetId?: string;

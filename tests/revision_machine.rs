@@ -255,6 +255,23 @@ fn recover_refuses_ambiguous_paid_work_without_resubmitting() {
 fn local_revision_reorders_copied_stills_removes_music_and_publishes_valid_video() {
     let root = temp("execute-local");
     let source = source(&root);
+    let beat = |id: &str, priority: u8| serde_json::json!({"id":id,"speaker":"narrator","delivery":"warm","pause_ms":0,"camera":"push in","priority":priority,"music":"silence","ambience":"ocean","effect":"bell","effect_percent":60});
+    let director = serde_json::json!({"selected":"mystery","rationale":"a reveal","treatments":[],"effects":true,"beats":[beat("scene-a",10),beat("scene-b",95)]});
+    fs::write(
+        source.join("director.json"),
+        serde_json::to_vec(&director).unwrap(),
+    )
+    .unwrap();
+    let (ranked, selection) = plan(
+        &root,
+        serde_json::json!({"version":1,"source":source,"revision_id":"ranked","legacy_reuse":"trust","arguments":["--video-scenes","1"]}),
+    );
+    assert!(ranked.status.success());
+    assert!(selection["request"]["arguments"]
+        .as_array()
+        .unwrap()
+        .windows(2)
+        .any(|pair| pair == ["--video-scene-id", "scene-b"]));
     write_color_jpeg(&source.join("scene-00.jpg"), "red");
     write_color_jpeg(&source.join("scene-01.jpg"), "blue");
     write_color_jpeg(&source.join("poster.jpg"), "green");
@@ -308,6 +325,13 @@ fn local_revision_reorders_copied_stills_removes_music_and_publishes_valid_video
     assert_eq!(completed["stage"], "publish");
     assert_eq!(completed["state"], "completed");
     let destination = root.join("run/revisions/local-reorder");
+    let direction: serde_json::Value =
+        serde_json::from_slice(&fs::read(destination.join("director.json")).unwrap()).unwrap();
+    assert_eq!(direction["beats"][0]["id"], "scene-b");
+    assert_eq!(direction["beats"][0]["priority"], 95);
+    for name in ["ambience.wav", "effects.wav", "soundscape.wav"] {
+        assert!(destination.join(name).is_file(), "missing {name}");
+    }
     assert_eq!(sha256(&destination.join("scene-00.jpg")), blue_hash);
     assert_eq!(sha256(&destination.join("scene-01.jpg")), red_hash);
     assert!(!destination.join("music.wav").exists());
